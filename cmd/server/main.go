@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,6 +26,8 @@ type Config struct {
 	Addr      string
 	Window    int
 	Threshold float64
+	Workers   int
+	QueueSize int
 }
 
 func LoadConfig() Config {
@@ -32,6 +35,8 @@ func LoadConfig() Config {
 		Addr:      env("ADDR", ":8080"),
 		Window:    envInt("WINDOW_SIZE", analytics.DefaultWindow),
 		Threshold: envFloat("THRESHOLD", analytics.DefaultThreshold),
+		Workers:   envInt("WORKERS", 4),
+		QueueSize: envInt("QUEUE_SIZE", 4096),
 	}
 }
 
@@ -62,13 +67,30 @@ func envFloat(key string, def float64) float64 {
 
 type Server struct {
 	analyzer *analytics.Analyzer
+	events   chan Event
 	logger   *slog.Logger
 }
 
 func NewServer(cfg Config, logger *slog.Logger) *Server {
 	return &Server{
 		analyzer: analytics.NewAnalyzer(cfg.Window, cfg.Threshold),
+		events:   make(chan Event, cfg.QueueSize),
 		logger:   logger,
+	}
+}
+
+func (s *Server) submit(ctx context.Context, ev Event) error {
+	select {
+	case s.events <- ev:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) worker() {
+	for ev := range s.events {
+		s.analyzer.Push(ev.RPS)
 	}
 }
 
@@ -86,9 +108,15 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	if ev.Timestamp == 0 {
 		ev.Timestamp = time.Now().Unix()
 	}
-	res := s.analyzer.Push(ev.RPS)
+	ctx, cancel := context.WithTimeout(r.Context(), 100*time.Millisecond)
+	defer cancel()
+	if err := s.submit(ctx, ev); err != nil {
+		http.Error(w, "queue overflow", http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"status": "ok", "anomaly": res.Anomaly, "z": res.ZScore})
+	w.WriteHeader(http.StatusAccepted)
+	json.NewEncoder(w).Encode(map[string]string{"status": "queued"})
 }
 
 func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
@@ -119,6 +147,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var wg sync.WaitGroup
+	for i := 0; i < cfg.Workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			srv.worker()
+		}()
+	}
+
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.routes(),
@@ -133,10 +170,17 @@ func main() {
 		_ = httpSrv.Shutdown(shCtx)
 	}()
 
-	logger.Info("analytics service started", "addr", cfg.Addr, "window", cfg.Window, "threshold", cfg.Threshold)
+	logger.Info("analytics service started",
+		"addr", cfg.Addr,
+		"window", cfg.Window,
+		"threshold", cfg.Threshold,
+		"workers", cfg.Workers,
+		"queue", cfg.QueueSize)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("server failed", "err", err)
 		os.Exit(1)
 	}
+	close(srv.events)
+	wg.Wait()
 	logger.Info("stopped")
 }
