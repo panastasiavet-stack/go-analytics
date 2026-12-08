@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/user-vm/go-analytics/internal/analytics"
+	"github.com/user-vm/go-analytics/internal/cache"
 )
 
 type Event struct {
@@ -24,6 +25,7 @@ type Event struct {
 
 type Config struct {
 	Addr      string
+	RedisAddr string
 	Window    int
 	Threshold float64
 	Workers   int
@@ -33,6 +35,7 @@ type Config struct {
 func LoadConfig() Config {
 	return Config{
 		Addr:      env("ADDR", ":8080"),
+		RedisAddr: os.Getenv("REDIS_ADDR"),
 		Window:    envInt("WINDOW_SIZE", analytics.DefaultWindow),
 		Threshold: envFloat("THRESHOLD", analytics.DefaultThreshold),
 		Workers:   envInt("WORKERS", 4),
@@ -67,6 +70,7 @@ func envFloat(key string, def float64) float64 {
 
 type Server struct {
 	analyzer *analytics.Analyzer
+	cache    *cache.Cache
 	events   chan Event
 	logger   *slog.Logger
 }
@@ -74,6 +78,7 @@ type Server struct {
 func NewServer(cfg Config, logger *slog.Logger) *Server {
 	return &Server{
 		analyzer: analytics.NewAnalyzer(cfg.Window, cfg.Threshold),
+		cache:    cache.New(cfg.RedisAddr),
 		events:   make(chan Event, cfg.QueueSize),
 		logger:   logger,
 	}
@@ -91,6 +96,12 @@ func (s *Server) submit(ctx context.Context, ev Event) error {
 func (s *Server) worker() {
 	for ev := range s.events {
 		s.analyzer.Push(ev.RPS)
+		if s.cache.Enabled() {
+			payload, err := json.Marshal(ev)
+			if err == nil {
+				_ = s.cache.SaveEvent(context.Background(), payload)
+			}
+		}
 	}
 }
 
@@ -120,9 +131,25 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
+	if s.analyzer.Filled() == 0 && s.cache.Enabled() {
+		s.rewarm(r.Context())
+	}
 	snap := s.analyzer.Snapshot()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(snap)
+}
+
+func (s *Server) rewarm(ctx context.Context) {
+	items, err := s.cache.LoadRecent(ctx, s.analyzer.Window())
+	if err != nil {
+		return
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		var ev Event
+		if json.Unmarshal(items[i], &ev) == nil {
+			s.analyzer.Push(ev.RPS)
+		}
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -146,6 +173,15 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if !srv.cache.Enabled() {
+		logger.Info("cache disabled, REDIS_ADDR is empty")
+	} else if err := srv.cache.Ping(ctx); err != nil {
+		logger.Warn("redis unreachable, cache disabled", "addr", cfg.RedisAddr, "err", err)
+		srv.cache = cache.New("")
+	} else {
+		logger.Info("redis connected", "addr", cfg.RedisAddr)
+	}
 
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.Workers; i++ {
@@ -175,7 +211,8 @@ func main() {
 		"window", cfg.Window,
 		"threshold", cfg.Threshold,
 		"workers", cfg.Workers,
-		"queue", cfg.QueueSize)
+		"queue", cfg.QueueSize,
+		"cache", srv.cache.Enabled())
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("server failed", "err", err)
 		os.Exit(1)
