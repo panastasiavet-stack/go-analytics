@@ -13,8 +13,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/user-vm/go-analytics/internal/analytics"
 	"github.com/user-vm/go-analytics/internal/cache"
+	"github.com/user-vm/go-analytics/internal/metrics"
 )
 
 type Event struct {
@@ -69,16 +72,24 @@ func envFloat(key string, def float64) float64 {
 }
 
 type Server struct {
-	analyzer *analytics.Analyzer
-	cache    *cache.Cache
-	events   chan Event
-	logger   *slog.Logger
+	analyzer      *analytics.Analyzer
+	cache         *cache.Cache
+	col           *metrics.Collector
+	reg           *prometheus.Registry
+	events        chan Event
+	logger        *slog.Logger
+	lastMu        sync.Mutex
+	lastAnomalyAt time.Time
 }
 
 func NewServer(cfg Config, logger *slog.Logger) *Server {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
 	return &Server{
 		analyzer: analytics.NewAnalyzer(cfg.Window, cfg.Threshold),
 		cache:    cache.New(cfg.RedisAddr),
+		col:      metrics.New(reg),
+		reg:      reg,
 		events:   make(chan Event, cfg.QueueSize),
 		logger:   logger,
 	}
@@ -95,7 +106,12 @@ func (s *Server) submit(ctx context.Context, ev Event) error {
 
 func (s *Server) worker() {
 	for ev := range s.events {
-		s.analyzer.Push(ev.RPS)
+		res := s.analyzer.Push(ev.RPS)
+		if res.Anomaly {
+			s.col.OnAnomaly()
+			s.logAnomaly(res)
+		}
+		s.col.OnEvent(s.analyzer.Filled(), res.Mean)
 		if s.cache.Enabled() {
 			payload, err := json.Marshal(ev)
 			if err == nil {
@@ -103,6 +119,20 @@ func (s *Server) worker() {
 			}
 		}
 	}
+}
+
+func (s *Server) logAnomaly(res analytics.Result) {
+	s.lastMu.Lock()
+	defer s.lastMu.Unlock()
+	if time.Since(s.lastAnomalyAt) < time.Second {
+		return
+	}
+	s.lastAnomalyAt = time.Now()
+	s.logger.Warn("anomaly detected",
+		"value", res.Value,
+		"mean", res.Mean,
+		"stddev", res.StdDev,
+		"z", res.ZScore)
 }
 
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
@@ -157,11 +187,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("ok"))
 }
 
+func (s *Server) instrument(route string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next(w, r)
+		s.col.Observe(route, time.Since(start).Seconds())
+	}
+}
+
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ingest", s.handleIngest)
-	mux.HandleFunc("/analyze", s.handleAnalyze)
-	mux.HandleFunc("/healthz", s.handleHealth)
+	mux.HandleFunc("/ingest", s.instrument("/ingest", s.handleIngest))
+	mux.HandleFunc("/analyze", s.instrument("/analyze", s.handleAnalyze))
+	mux.HandleFunc("/healthz", s.instrument("/healthz", s.handleHealth))
+	mux.Handle("/metrics", promhttp.HandlerFor(s.reg, promhttp.HandlerOpts{}))
 	return mux
 }
 
