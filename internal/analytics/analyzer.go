@@ -69,17 +69,19 @@ func StdDev(values []float64, mean float64) float64 {
 func (a *Analyzer) evaluate(value float64, history []float64) Result {
 	mean := Mean(history)
 	sd := StdDev(history, mean)
-	z := 0.0
-	if sd > 0 {
-		z = (value - mean) / sd
+	res := Result{Value: value, Mean: mean, StdDev: sd}
+	switch {
+	case len(history) < 2:
+		res.ZScore = 0
+		res.Anomaly = false
+	case sd == 0:
+		res.ZScore = 0
+		res.Anomaly = value != mean
+	default:
+		res.ZScore = (value - mean) / sd
+		res.Anomaly = math.Abs(res.ZScore) > a.threshold
 	}
-	return Result{
-		Value:   value,
-		Mean:    mean,
-		StdDev:  sd,
-		ZScore:  z,
-		Anomaly: math.Abs(z) > a.threshold,
-	}
+	return res
 }
 
 func (a *Analyzer) Push(value float64) Result {

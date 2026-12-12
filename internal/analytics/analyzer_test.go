@@ -63,6 +63,23 @@ func TestWarmupNoFalsePositive(t *testing.T) {
 	}
 }
 
+func TestSigmaZeroFlatWindow(t *testing.T) {
+	a := NewAnalyzer(50, 2.0)
+	for i := 0; i < 10; i++ {
+		a.Push(150)
+	}
+	res := a.Push(400)
+	if !res.Anomaly {
+		t.Fatal("spike on flat window must be detected")
+	}
+	if res.ZScore != 0 {
+		t.Fatalf("z = %v, want 0 for sigma zero", res.ZScore)
+	}
+	if a.Push(150).Anomaly {
+		t.Fatal("value equal to mean on flat window is not an anomaly")
+	}
+}
+
 func TestSpikeDetection(t *testing.T) {
 	a := NewAnalyzer(50, 2.0)
 	for i := 0; i < 50; i++ {
