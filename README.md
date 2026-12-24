@@ -1,29 +1,29 @@
 # go-analytics
 
-High-load event ingestion service with streaming analytics on pure Go: rolling average (window 50), z-score anomaly detection (threshold 2 sigma), worker pool, Redis cache, Prometheus metrics, HPA autoscaling in Kubernetes.
+Высоконагруженный сервис приёма событий с потоковой аналитикой на чистом Go: скользящее среднее (окно 50), обнаружение аномалий по z-оценке (порог 2 сигмы), пул воркеров, кэш Redis, метрики Prometheus, автомасштабирование HPA в Kubernetes.
 
-## Endpoints
+## Эндпоинты
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | /ingest | Accept event JSON `{"timestamp":..., "cpu":..., "rps":...}` |
-| GET | /analyze | Rolling window snapshot |
-| GET | /healthz | Liveness and readiness probe |
-| GET | /metrics | Prometheus exposition |
-| GET | /debug/pprof/ | CPU and heap profiling |
+| POST | /ingest | Принять JSON события `{"timestamp":..., "cpu":..., "rps":...}` |
+| GET | /analyze | Снимок скользящего окна |
+| GET | /healthz | Проба живучести (liveness) и готовности (readiness) |
+| GET | /metrics | Экспозиция метрик Prometheus |
+| GET | /debug/pprof/ | Профилирование CPU и кучи (heap) |
 
-## Configuration
+## Конфигурация
 
 | Env | Default | Description |
 |-----|---------|-------------|
 | ADDR | :8080 | Listen address |
-| REDIS_ADDR | (empty) | Redis endpoint, cache disabled if empty |
-| WINDOW_SIZE | 50 | Rolling window size |
-| THRESHOLD | 2.0 | Z-score threshold |
-| WORKERS | 4 | Analyzer worker pool size |
-| QUEUE_SIZE | 4096 | Ingest channel buffer |
+| REDIS_ADDR | (empty) | Адрес Redis; кэш отключён, если пусто |
+| WINDOW_SIZE | 50 | Размер скользящего окна |
+| THRESHOLD | 2.0 | Порог z-оценки |
+| WORKERS | 4 | Размер пула воркеров анализатора |
+| QUEUE_SIZE | 4096 | Буфер канала приёма |
 
-## Run locally
+## Локальный запуск
 
     go build -o bin/analytics ./cmd/server
     REDIS_ADDR=127.0.0.1:6379 ADDR=:8080 ./bin/analytics
@@ -32,9 +32,9 @@ High-load event ingestion service with streaming analytics on pure Go: rolling a
 
     ./scripts/evaluate.sh 10000
 
-Generates a deterministic stream (seed 42, 5% labeled anomalies) and reports TP/FP/FN/TN, precision, recall, F1, accuracy and FP-rate for the 2 sigma and 3 sigma thresholds.
+Генерирует детерминированный поток (seed 42, 5% размеченных аномалий) и выводит TP/FP/FN/TN, точность (precision), полноту (recall), F1, accuracy и уровень ложных срабатываний (FP-rate) для порогов 2 сигмы и 3 сигмы.
 
-## Deploy to Minikube
+## Развёртывание в Minikube
 
     docker build -t go-analytics:1.0.0 .
     minikube start --cpus=4 --memory=6g --driver=docker
@@ -42,16 +42,16 @@ Generates a deterministic stream (seed 42, 5% labeled anomalies) and reports TP/
     minikube addons enable ingress
     kubectl apply -f deploy/
 
-## Monitoring
+## Мониторинг
 
     helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
     helm install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
       --set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false \
       --set prometheus.prometheusSpec.ruleSelectorNilUsesHelmValues=false
 
-The ServiceMonitor and the HighAnomalyRate rule ship in deploy/monitoring.yaml.
+ServiceMonitor и правило HighAnomalyRate поставляются в deploy/monitoring.yaml.
 
-## Load test
+## Нагрузочное тестирование
 
     kubectl port-forward svc/analytics 8080:80 &
     hey -z 60s -c 200 -m POST -T application/json -D event.json http://127.0.0.1:8080/ingest
